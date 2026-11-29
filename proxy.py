@@ -1,12 +1,15 @@
 """Streaming HLS / M3U8 reverse proxy to bypass CDN CORS restrictions."""
 from __future__ import annotations
 import ipaddress
+import logging
 import re
 import urllib.parse
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 import httpx
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/proxy", tags=["proxy"])
 
@@ -114,8 +117,29 @@ async def proxy_m3u8(url: str = Query(...), request: Request = None):
         }
     )
 
+async def _handle_segment_head(client: httpx.AsyncClient, url: str, headers: dict) -> Response:
+    try:
+        r = await client.head(url, headers=headers)
+        res_headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+            "Accept-Ranges": "bytes",
+            "Content-Type": "video/mp2t",
+        }
+        for h in ("content-length", "content-range"):
+            if h in r.headers:
+                res_headers[h.title()] = r.headers[h]
+        await r.aclose()
+        return Response(status_code=r.status_code, headers=res_headers, media_type="video/mp2t")
+    except Exception as e:
+        raise HTTPException(502, f"Failed to probe segment: {e}")
+
+
 @router.api_route("/segment", methods=["GET", "HEAD", "OPTIONS"])
 async def proxy_segment(url: str = Query(...), request: Request = None):
+    """Stream video chunks (.ts / .xls) with CORS and range request forwarding."""
     if request and request.method == "OPTIONS":
         return Response(headers={
             "Access-Control-Allow-Origin": "*",
@@ -124,34 +148,13 @@ async def proxy_segment(url: str = Query(...), request: Request = None):
         })
     if not is_safe_proxy_url(url):
         raise HTTPException(400, "Invalid or disallowed proxy target URL")
-    """Stream video chunks (.ts / .xls) with CORS and range request forwarding."""
+
     client = get_http_client()
     method = request.method if request else "GET"
-    
-    headers = {}
-    if request and "range" in request.headers:
-        headers["Range"] = request.headers["Range"]
+    headers = {"Range": request.headers["Range"]} if request and "range" in request.headers else {}
 
-    # Handle HEAD probes without streaming body
     if method == "HEAD":
-        try:
-            r = await client.head(url, headers=headers)
-            res_headers = {
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-                "Access-Control-Allow-Headers": "*",
-                "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-                "Accept-Ranges": "bytes",
-                "Content-Type": "video/mp2t",
-            }
-            if "content-length" in r.headers:
-                res_headers["Content-Length"] = r.headers["content-length"]
-            if "content-range" in r.headers:
-                res_headers["Content-Range"] = r.headers["content-range"]
-            await r.aclose()
-            return Response(status_code=r.status_code, headers=res_headers, media_type="video/mp2t")
-        except Exception as e:
-            raise HTTPException(502, f"Failed to probe segment: {e}")
+        return await _handle_segment_head(client, url, headers)
 
     try:
         req = client.build_request("GET", url, headers=headers)
@@ -168,8 +171,7 @@ async def proxy_segment(url: str = Query(...), request: Request = None):
         "Content-Type": "video/mp2t",
         "Cache-Control": "public, max-age=86400",
     }
-    
-    for h in ["content-length", "content-range"]:
+    for h in ("content-length", "content-range"):
         if h in r.headers:
             response_headers[h] = r.headers[h]
 
@@ -177,17 +179,17 @@ async def proxy_segment(url: str = Query(...), request: Request = None):
         try:
             async for chunk in r.aiter_bytes(chunk_size=131072):
                 yield chunk
-        except Exception:
-            pass
+        except (httpx.HTTPError, OSError) as exc:
+            logger.debug("Segment stream interrupted for %s: %s", url, exc)
         finally:
             try:
                 await r.aclose()
-            except Exception:
-                pass
+            except (httpx.HTTPError, OSError) as exc:
+                logger.debug("Segment stream close error: %s", exc)
 
     return StreamingResponse(
         body_stream(),
         status_code=r.status_code,
         headers=response_headers,
-        media_type="video/mp2t"
+        media_type="video/mp2t",
     )

@@ -6,6 +6,7 @@ Windows (MPV, VLC, PotPlayer, MPC-HC), Linux, and macOS.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 # Terminal styling
 C_RESET = "\033[0m"
@@ -225,53 +228,42 @@ def get_player_catalog() -> List[Dict[str, Any]]:
         return catalog
 
 
+_WIN_PLAYER_EXES: Dict[str, List[str]] = {
+    "vlc": [
+        r"%ProgramFiles%\VideoLAN\VLC\vlc.exe",
+        r"%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe",
+    ],
+    "potplayer": [
+        r"%ProgramFiles%\DAUM\PotPlayer\PotPlayer64.exe",
+        r"%ProgramFiles(x86)%\DAUM\PotPlayer\PotPlayerMini.exe",
+        r"%ProgramFiles%\DAUM\PotPlayer\PotPlayerMini64.exe",
+    ],
+    "mpc-hc": [
+        r"%ProgramFiles%\MPC-HC\mpc-hc64.exe",
+        r"%ProgramFiles(x86)%\MPC-HC\mpc-hc.exe",
+    ],
+}
+
+
 def check_player_installed(player_id: str) -> bool:
     """Check if the given player is installed / available on system."""
     plat = get_platform_name()
     if plat == "termux":
-        if player_id in ("mpv-android", "vlc-android", "just-player", "mx-player"):
-            # Check via pm path if available, or assume available if am works
-            return True
         if player_id == "termux-open":
             return shutil.which("termux-open-url") is not None or shutil.which("am") is not None
         if player_id == "mpv":
             return shutil.which("mpv") is not None
         return True
 
-    elif plat == "windows":
-        if player_id == "mpv":
-            return shutil.which("mpv") is not None or shutil.which("mpv.exe") is not None
-        if player_id == "vlc":
-            if shutil.which("vlc") is not None:
-                return True
-            for p in [
-                os.path.expandvars(r"%ProgramFiles%\VideoLAN\VLC\vlc.exe"),
-                os.path.expandvars(r"%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe"),
-            ]:
-                if os.path.exists(p):
-                    return True
-            return False
-        if player_id == "potplayer":
-            for p in [
-                os.path.expandvars(r"%ProgramFiles%\DAUM\PotPlayer\PotPlayer64.exe"),
-                os.path.expandvars(r"%ProgramFiles(x86)%\DAUM\PotPlayer\PotPlayerMini.exe"),
-                os.path.expandvars(r"%ProgramFiles%\DAUM\PotPlayer\PotPlayerMini64.exe"),
-            ]:
-                if os.path.exists(p):
-                    return True
-            return False
-        if player_id == "mpc-hc":
-            for p in [
-                os.path.expandvars(r"%ProgramFiles%\MPC-HC\mpc-hc64.exe"),
-                os.path.expandvars(r"%ProgramFiles(x86)%\MPC-HC\mpc-hc.exe"),
-            ]:
-                if os.path.exists(p):
-                    return True
-            return False
+    if plat == "windows":
+        if shutil.which(player_id) is not None or shutil.which(f"{player_id}.exe") is not None:
+            return True
+        candidates = _WIN_PLAYER_EXES.get(player_id)
+        if candidates is not None:
+            return any(os.path.exists(os.path.expandvars(p)) for p in candidates)
         return True
 
-    else:
-        return shutil.which(player_id) is not None
+    return shutil.which(player_id) is not None
 
 
 # -----------------------------------------------------------------------------
@@ -409,145 +401,102 @@ def play_stream(
     return _play_system_default(stream_url=stream_url)
 
 
+_TERMUX_INTENT_SPECS: Dict[str, tuple[str, Optional[str], str]] = {
+    "mpv-android": ("is.xyz.mpv/.MPVActivity", "http-header-fields", "position"),
+    "vlc-android": ("org.videolan.vlc/.gui.video.VideoPlayerActivity", "http-header-fields", "from_start"),
+    "just-player": ("com.brouken.player/.PlayerActivity", None, "position"),
+    "mx-player": ("com.mxtech.videoplayer.ad/.ActivityScreen", "headers", "position"),
+}
+
+
+def _build_termux_intent_cmd(
+    player: str,
+    stream_url: str,
+    title_label: str,
+    resume_position: float,
+) -> List[str]:
+    spec = _TERMUX_INTENT_SPECS.get(player)
+    if not spec:
+        if shutil.which("termux-open-url"):
+            return ["termux-open-url", stream_url]
+        return ["am", "start", "-a", "android.intent.action.VIEW", "-d", stream_url, "-t", "video/*"]
+
+    component, header_key, pos_key = spec
+    cmd = [
+        "am", "start",
+        "-a", "android.intent.action.VIEW",
+        "-d", stream_url,
+        "-t", "video/*",
+        "-n", component,
+        "-e", "title", title_label,
+    ]
+    if header_key:
+        header_val = "Referer: https://play.app/,User-Agent: Mozilla/5.0" if player == "mpv-android" else "Referer: https://play.app/"
+        cmd.extend(["--esa", header_key, header_val])
+    if resume_position > 10:
+        pos_flag = "--el" if pos_key == "from_start" else "--ei"
+        cmd.extend([pos_flag, pos_key, str(int(resume_position * 1000))])
+    return cmd
+
+
 def _play_termux_intent(
     player: str,
     stream_url: str,
     title_label: str,
-    resume_position: float
+    resume_position: float,
 ) -> Tuple[float, float]:
     """Launch Android video player via am start intent or termux-open."""
     print(f"\n{C_GREEN}{C_BOLD}▶ Launching {player} on Android...{C_RESET}")
-
-    intent_cmd: List[str] = []
-
-    if player == "mpv-android":
-        # Official MPV Android Activity
-        intent_cmd = [
-            "am", "start",
-            "-a", "android.intent.action.VIEW",
-            "-d", stream_url,
-            "-t", "video/*",
-            "-n", "is.xyz.mpv/.MPVActivity",
-            "-e", "title", title_label,
-            "--esa", "http-header-fields", "Referer: https://play.app/,User-Agent: Mozilla/5.0"
-        ]
-        if resume_position > 10:
-            intent_cmd.extend(["--ei", "position", str(int(resume_position * 1000))])
-
-    elif player == "vlc-android":
-        # Official VLC Android Activity
-        intent_cmd = [
-            "am", "start",
-            "-a", "android.intent.action.VIEW",
-            "-d", stream_url,
-            "-t", "video/*",
-            "-n", "org.videolan.vlc/.gui.video.VideoPlayerActivity",
-            "-e", "title", title_label,
-            "--esa", "http-header-fields", "Referer: https://play.app/"
-        ]
-        if resume_position > 10:
-            intent_cmd.extend(["--el", "from_start", str(int(resume_position * 1000))])
-
-    elif player == "just-player":
-        # Just Player
-        intent_cmd = [
-            "am", "start",
-            "-a", "android.intent.action.VIEW",
-            "-d", stream_url,
-            "-t", "video/*",
-            "-n", "com.brouken.player/.PlayerActivity",
-            "-e", "title", title_label
-        ]
-        if resume_position > 10:
-            intent_cmd.extend(["--ei", "position", str(int(resume_position * 1000))])
-
-    elif player == "mx-player":
-        # MX Player (Free or Pro)
-        intent_cmd = [
-            "am", "start",
-            "-a", "android.intent.action.VIEW",
-            "-d", stream_url,
-            "-t", "video/*",
-            "-e", "title", title_label,
-            "--esa", "headers", "Referer: https://play.app/"
-        ]
-        if resume_position > 10:
-            intent_cmd.extend(["--ei", "position", str(int(resume_position * 1000))])
-
-    else:
-        # termux-open fallback (System Chooser)
-        if shutil.which("termux-open-url"):
-            intent_cmd = ["termux-open-url", stream_url]
-        else:
-            intent_cmd = [
-                "am", "start",
-                "-a", "android.intent.action.VIEW",
-                "-d", stream_url,
-                "-t", "video/*"
-            ]
+    intent_cmd = _build_termux_intent_cmd(player, stream_url, title_label, resume_position)
 
     try:
         res = subprocess.run(intent_cmd, capture_output=True, text=True)
         if res.returncode != 0 and "Activity not found" in (res.stderr or ""):
             print(f"{C_YELLOW}Notice: {player} is not installed on this Android device.{C_RESET}")
             print(f"{C_CYAN}Falling back to Android system player chooser...{C_RESET}")
-            fallback_cmd = ["am", "start", "-a", "android.intent.action.VIEW", "-d", stream_url, "-t", "video/*"]
-            subprocess.run(fallback_cmd)
+            subprocess.run(["am", "start", "-a", "android.intent.action.VIEW", "-d", stream_url, "-t", "video/*"])
         elif res.returncode != 0:
-            # If am failed (e.g. permission or not in Termux environment), try termux-open-url
             if shutil.which("termux-open-url"):
                 subprocess.run(["termux-open-url", stream_url])
             else:
                 print(f"{C_YELLOW}Player intent output: {res.stderr.strip()}{C_RESET}")
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         print(f"{C_RED}Error launching Android player: {e}{C_RESET}")
         print(f"Stream URL: {stream_url}")
 
-    # Prompt user in Termux console
     print(f"\n{C_GOLD}Playing in Android player.{C_RESET}")
     print(f"{C_DIM}Press Enter when done watching to save progress and return, or 'q' to quit:{C_RESET} ", end="")
     try:
-        ans = input().strip()
-        if ans.lower() == "q":
+        if input().strip().lower() == "q":
             return (0.0, 0.0)
     except (KeyboardInterrupt, EOFError):
         print()
         return (0.0, 0.0)
 
-    # Return estimated full watch if user finished episode
     return (1400.0, 1440.0)
 
 
-def _play_mpv(
-    stream_url: str,
-    title_label: str,
-    anime_id: str,
-    ep_id: str,
-    resume_position: float,
-    skip_data: Optional[Dict[str, Any]]
-) -> Tuple[float, float]:
-    """Launch MPV with custom Lua AniSkip auto-skipping and progress tracking."""
-    mpv_bin = shutil.which("mpv")
-    if not mpv_bin and is_windows():
-        mpv_bin = shutil.which("mpv.exe")
+def _extract_skip_intervals(skip_data: Optional[Dict[str, Any]]) -> List[tuple[str, float, float]]:
+    if not skip_data:
+        return []
+    op = skip_data.get("op")
+    ed = skip_data.get("ed")
+    for item in skip_data.get("results", []):
+        stype = str(item.get("type", "")).lower()
+        if stype == "op" and not op:
+            op = item
+        elif stype == "ed" and not ed:
+            ed = item
 
-    if not mpv_bin:
-        print(f"\n{C_RED}mpv is not installed or not in PATH.{C_RESET}")
-        print(f"{C_CYAN}Install MPV or run `anime-cli --config-player` to pick a different player.{C_RESET}")
-        print(f"Stream URL: {stream_url}\n")
-        return (0.0, 0.0)
+    intervals: List[tuple[str, float, float]] = []
+    for label, entry in (("Opening", op), ("Ending", ed)):
+        if isinstance(entry, dict) and "start" in entry and "end" in entry:
+            intervals.append((label, float(entry["start"]), float(entry["end"])))
+    return intervals
 
-    # Cross-platform temp files
-    temp_dir = tempfile.gettempdir()
-    safe_aid = (anime_id or "anime").replace("/", "_")
-    safe_eid = (ep_id or "ep").replace("/", "_")
-    pid = os.getpid()
-    progress_file = os.path.join(temp_dir, f"anime_cli_prog_{pid}_{safe_aid}_{safe_eid}.txt")
-    lua_script_path = os.path.join(temp_dir, f"anime_cli_mpv_{pid}_{safe_aid}_{safe_eid}.lua")
 
-    # Clean lua path for Windows escape
+def _build_mpv_lua_script(progress_file: str, skip_data: Optional[Dict[str, Any]]) -> str:
     norm_prog = progress_file.replace("\\", "/")
-
     lua_code = [
         f'local progress_file = "{norm_prog}"',
         'local last_pos = 0',
@@ -564,58 +513,73 @@ def _play_mpv(
         '        f:write(string.format("%.2f %.2f", last_pos, last_dur))',
         '        f:close()',
         '    end',
-        'end)'
+        'end)',
     ]
+    for label, start_s, end_s in _extract_skip_intervals(skip_data):
+        var = label.lower()
+        lua_code.extend([
+            f'local {var}_start = {start_s}',
+            f'local {var}_end = {end_s}',
+            f'local {var}_skipped = false',
+            'mp.observe_property("time-pos", "number", function(name, pos)',
+            f'    if pos and not {var}_skipped and pos >= {var}_start and pos < ({var}_end - 1) then',
+            f'        {var}_skipped = true',
+            f'        mp.set_property_number("time-pos", {var}_end)',
+            f'        mp.osd_message("⚡ Skipped {label} Theme", 3)',
+            '    end',
+            'end)',
+        ])
+        print(f"{C_GOLD}⚡ AniSkip: Auto-skip {label} armed ({int(start_s)}s -> {int(end_s)}s){C_RESET}")
+    return "\n".join(lua_code)
 
-    # Arm AniSkip OP/ED triggers if available
-    if skip_data:
-        op = skip_data.get("op")
-        ed = skip_data.get("ed")
-        if not op or not ed:
-            for item in skip_data.get("results", []):
-                stype = str(item.get("type", "")).lower()
-                if stype == "op" and not op:
-                    op = item
-                elif stype == "ed" and not ed:
-                    ed = item
-        if op and isinstance(op, dict) and "start" in op and "end" in op:
-            op_start = float(op["start"])
-            op_end = float(op["end"])
-            lua_code.extend([
-                f'local op_start = {op_start}',
-                f'local op_end = {op_end}',
-                'local op_skipped = false',
-                'mp.observe_property("time-pos", "number", function(name, pos)',
-                '    if pos and not op_skipped and pos >= op_start and pos < (op_end - 1) then',
-                '        op_skipped = true',
-                '        mp.set_property_number("time-pos", op_end)',
-                '        mp.osd_message("⚡ Skipped Opening Theme", 3)',
-                '    end',
-                'end)'
-            ])
-            print(f"{C_GOLD}⚡ AniSkip: Auto-skip Opening armed ({int(op_start)}s -> {int(op_end)}s){C_RESET}")
 
-        if ed and isinstance(ed, dict) and "start" in ed and "end" in ed:
-            ed_start = float(ed["start"])
-            ed_end = float(ed["end"])
-            lua_code.extend([
-                f'local ed_start = {ed_start}',
-                f'local ed_end = {ed_end}',
-                'local ed_skipped = false',
-                'mp.observe_property("time-pos", "number", function(name, pos)',
-                '    if pos and not ed_skipped and pos >= ed_start and pos < (ed_end - 1) then',
-                '        ed_skipped = true',
-                '        mp.set_property_number("time-pos", ed_end)',
-                '        mp.osd_message("⚡ Skipped Ending Theme", 3)',
-                '    end',
-                'end)'
-            ])
-            print(f"{C_GOLD}⚡ AniSkip: Auto-skip Ending armed ({int(ed_start)}s -> {int(ed_end)}s){C_RESET}")
+def _read_mpv_progress_and_cleanup(progress_file: str, lua_script_path: str) -> Tuple[float, float]:
+    final_pos, final_dur = 0.0, 0.0
+    if os.path.exists(progress_file):
+        try:
+            with open(progress_file, "r", encoding="utf-8") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 2:
+                final_pos = float(parts[0])
+                final_dur = float(parts[1])
+            os.remove(progress_file)
+        except (OSError, ValueError) as exc:
+            logger.debug("Failed reading/removing MPV progress file %s: %s", progress_file, exc)
+    if os.path.exists(lua_script_path):
+        try:
+            os.remove(lua_script_path)
+        except OSError as exc:
+            logger.debug("Failed removing MPV lua script %s: %s", lua_script_path, exc)
+    return (final_pos, final_dur)
+
+
+def _play_mpv(
+    stream_url: str,
+    title_label: str,
+    anime_id: str,
+    ep_id: str,
+    resume_position: float,
+    skip_data: Optional[Dict[str, Any]],
+) -> Tuple[float, float]:
+    """Launch MPV with custom Lua AniSkip auto-skipping and progress tracking."""
+    mpv_bin = shutil.which("mpv") or (shutil.which("mpv.exe") if is_windows() else None)
+    if not mpv_bin:
+        print(f"\n{C_RED}mpv is not installed or not in PATH.{C_RESET}")
+        print(f"{C_CYAN}Install MPV or run `anime-cli --config-player` to pick a different player.{C_RESET}")
+        print(f"Stream URL: {stream_url}\n")
+        return (0.0, 0.0)
+
+    temp_dir = tempfile.gettempdir()
+    safe_aid = (anime_id or "anime").replace("/", "_")
+    safe_eid = (ep_id or "ep").replace("/", "_")
+    pid = os.getpid()
+    progress_file = os.path.join(temp_dir, f"anime_cli_prog_{pid}_{safe_aid}_{safe_eid}.txt")
+    lua_script_path = os.path.join(temp_dir, f"anime_cli_mpv_{pid}_{safe_aid}_{safe_eid}.lua")
 
     try:
         with open(lua_script_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lua_code))
-    except Exception as e:
+            f.write(_build_mpv_lua_script(progress_file, skip_data))
+    except OSError as e:
         print(f"{C_RED}Warning: Failed to write MPV lua hook: {e}{C_RESET}")
 
     mpv_cmd = [
@@ -625,35 +589,18 @@ def _play_mpv(
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "--referrer=https://play.app/",
         f"--script={lua_script_path}",
-        stream_url
     ]
-
     if resume_position > 10:
-        mpv_cmd.insert(len(mpv_cmd) - 1, f"--start={int(resume_position)}")
+        mpv_cmd.append(f"--start={int(resume_position)}")
+    mpv_cmd.append(stream_url)
 
     print(f"\n{C_GREEN}{C_BOLD}▶ Playing in MPV... (Press 'q' to quit, Space to pause, arrows to seek){C_RESET}")
-    final_pos = 0.0
-    final_dur = 0.0
     try:
         subprocess.run(mpv_cmd)
     finally:
-        if os.path.exists(progress_file):
-            try:
-                with open(progress_file, "r", encoding="utf-8") as f:
-                    parts = f.read().strip().split()
-                    if len(parts) >= 2:
-                        final_pos = float(parts[0])
-                        final_dur = float(parts[1])
-                os.remove(progress_file)
-            except Exception:
-                pass
-        if os.path.exists(lua_script_path):
-            try:
-                os.remove(lua_script_path)
-            except Exception:
-                pass
+        result = _read_mpv_progress_and_cleanup(progress_file, lua_script_path)
 
-    return (final_pos, final_dur)
+    return result
 
 
 def _play_vlc(stream_url: str, title_label: str, resume_position: float) -> Tuple[float, float]:

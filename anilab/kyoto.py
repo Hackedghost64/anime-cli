@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import time
@@ -18,6 +19,7 @@ except ImportError:
 from .cache import stream_cache, episode_cache
 
 M3U8_RE = re.compile(r"https?://[^\s\"'<>\\]+?\.m3u8[^\s\"'<>\\]*")
+logger = logging.getLogger(__name__)
 CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
 # Upstream Kyoto cryptographic signing parameters
@@ -110,8 +112,8 @@ def _curl_post_form_sync(
                 import email.utils
                 server_time = email.utils.parsedate_to_datetime(date_hdr).timestamp()
                 new_offset = int(server_time - time.time())
-            except Exception:
-                pass
+            except (ValueError, TypeError, OverflowError) as exc:
+                logger.debug("Failed to parse Kyoto Date header %r: %s", date_hdr, exc)
 
     if r.status_code == 200:
         txt = r.text.strip()
@@ -119,7 +121,8 @@ def _curl_post_form_sync(
             return {}, new_offset
         try:
             return r.json(), new_offset
-        except Exception:
+        except ValueError as exc:
+            logger.debug("Kyoto non-JSON 200 response: %s", exc)
             return {"_raw": txt}, new_offset
 
     r.raise_for_status()
@@ -136,8 +139,8 @@ def _curl_get_text_sync(url: str, headers: Optional[Dict[str, str]] = None) -> s
             r = c.get(url, headers=clean_hdrs)
             r.raise_for_status()
             return r.text
-    except Exception:
-        pass
+    except _httpx.HTTPError as exc:
+        logger.debug("httpx GET failed for %s (%s); falling back to curl_cffi", url, exc)
 
     try:
         from curl_cffi import requests as creq

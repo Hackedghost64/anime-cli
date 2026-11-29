@@ -5,6 +5,7 @@ Direct mobile REST APIs, 1080p Kyoto streaming, AniSkip auto-skipping,
 Sub/Dub audio selector, and instant zero-config public tunneling.
 """
 from __future__ import annotations
+import logging
 import os
 import sys
 import json
@@ -57,6 +58,19 @@ C_RED = "\033[38;2;255;51;75m"
 
 APP_VERSION = "1.2.0"
 GITHUB_REPO = "Hackedghost64/anime-cli"
+logger = logging.getLogger(__name__)
+
+
+def _read_update_cache(cache_file: str) -> Dict[str, Any]:
+    if not os.path.exists(cache_file):
+        return {}
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as exc:
+        logger.debug("Failed to read update cache %s: %s", cache_file, exc)
+        return {}
+
 
 def check_for_cli_updates(timeout_sec: float = 1.2) -> Optional[str]:
     """Non-blocking background check for GitHub releases. Throttled to once every 24 hours."""
@@ -66,40 +80,31 @@ def check_for_cli_updates(timeout_sec: float = 1.2) -> Optional[str]:
         cache_file = os.path.join(cache_dir, "update_cache.json")
         now = time.time()
 
-        cached_data = {}
-        if os.path.exists(cache_file):
-            try:
-                with open(cache_file, "r") as f:
-                    cached_data = json.load(f)
-            except Exception:
-                pass
-
+        cached_data = _read_update_cache(cache_file)
         last_check = cached_data.get("last_check", 0)
         latest_version = cached_data.get("latest_version")
 
-        # If checked within 24 hours, return cached status
         if now - last_check < 86400 and latest_version:
-            if _is_newer_version(latest_version, APP_VERSION):
-                return latest_version
-            return None
+            return latest_version if _is_newer_version(latest_version, APP_VERSION) else None
 
         import urllib.request
         req = urllib.request.Request(
             f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-            headers={"User-Agent": "anime-cli", "Accept": "application/vnd.github.v3+json"}
+            headers={"User-Agent": "anime-cli", "Accept": "application/vnd.github.v3+json"},
         )
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode())
-                remote_tag = data.get("tag_name", "").lstrip("v").strip()
-                cached_data["last_check"] = now
-                cached_data["latest_version"] = remote_tag
-                with open(cache_file, "w") as f:
-                    json.dump(cached_data, f)
-                if remote_tag and _is_newer_version(remote_tag, APP_VERSION):
-                    return remote_tag
-    except Exception:
-        pass
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode())
+            remote_tag = data.get("tag_name", "").lstrip("v").strip()
+            cached_data["last_check"] = now
+            cached_data["latest_version"] = remote_tag
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(cached_data, f)
+            if remote_tag and _is_newer_version(remote_tag, APP_VERSION):
+                return remote_tag
+    except (OSError, ValueError, KeyError) as exc:
+        logger.debug("CLI update check skipped: %s", exc)
     return None
 
 def _is_newer_version(remote: str, current: str) -> bool:
@@ -132,8 +137,9 @@ def print_qr_code(url: str):
         qr = qrcode.QRCode(border=1)
         qr.add_data(url)
         qr.print_ascii(invert=True)
-    except Exception:
-        pass
+    except (ImportError, ValueError) as exc:
+        logger.debug("QR code rendering skipped: %s", exc)
+
 
 def fzf_select(options: List[str], prompt: str = "Select > ", preview_cmd: Optional[str] = None) -> Optional[int]:
     """Interactively select an option using fzf, or fallback to clean numeric prompt."""
@@ -145,11 +151,10 @@ def fzf_select(options: List[str], prompt: str = "Select > ", preview_cmd: Optio
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             out, _ = p.communicate(input="\n".join(options))
             if p.returncode == 0 and out.strip():
-                selected = out.strip()
-                return options.index(selected)
+                return options.index(out.strip())
             return None
-        except Exception:
-            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            logger.debug("fzf_select failed (%s); falling back to numeric prompt", exc)
 
     # Fallback numbered prompt
     print(f"\n{C_BOLD}{prompt}{C_RESET}")
@@ -190,23 +195,20 @@ def fzf_multi_select(options: List[str], prompt: str = "Select (TAB to pick mult
     """Interactively select multiple options using fzf -m, or fallback to range/number input."""
     if shutil.which("fzf"):
         cmd = [
-            "fzf", "-m", "--ansi", f"--prompt={prompt}", 
+            "fzf", "-m", "--ansi", f"--prompt={prompt}",
             "--reverse", "--height=50%", "--cycle",
-            "--header=TAB: select/deselect | Shift-TAB: toggle all | Enter: confirm selection"
+            "--header=TAB: select/deselect | Shift-TAB: toggle all | Enter: confirm selection",
         ]
         try:
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             out, _ = p.communicate(input="\n".join(options))
-            if p.returncode == 0 and out.strip():
-                selected_lines = [line.strip() for line in out.strip().split("\n") if line.strip()]
-                indices = []
-                for s in selected_lines:
-                    if s in options:
-                        indices.append(options.index(s))
-                return sorted(list(set(indices)))
-            return []
-        except Exception:
-            pass
+            if p.returncode != 0 or not out.strip():
+                return []
+            selected_lines = [line.strip() for line in out.strip().split("\n") if line.strip()]
+            option_index = {opt: idx for idx, opt in enumerate(options)}
+            return sorted({option_index[s] for s in selected_lines if s in option_index})
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("fzf_multi_select failed (%s); falling back to range prompt", exc)
 
     # Fallback to range / list input (e.g. 1-12, 1,3,5, all)
     print(f"\n{C_BOLD}{prompt}{C_RESET}")
@@ -314,8 +316,8 @@ def cmd_browser(port: int = 8000, share: bool = False, open_browser: bool = True
             try:
                 tunnel_proc.terminate()
                 tunnel_proc.wait(timeout=1.0)
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("Tunnel process cleanup error: %s", exc)
         if inhibitor:
             inhibitor.stop()
 
@@ -363,8 +365,8 @@ def create_sync_app(token: str, sync_done_event: Optional[threading.Event] = Non
                         latest_script = f.read()
                         if latest_script:
                             break
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.debug("Could not read provider bundle %s: %s", sp, exc)
 
         # Trigger clean server exit in 600ms if event provided
         if sync_done_event:
@@ -497,6 +499,53 @@ def cmd_update():
 # -----------------------------------------------------------------------------
 # COMMAND: clear-data (Clear all saved progress, history, watchlist, and cache)
 # -----------------------------------------------------------------------------
+def _remove_data_files() -> List[str]:
+    removed: List[str] = []
+    user_data_dir = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    data_dirs = [
+        os.path.join(user_data_dir, "anime-cli"),
+        os.path.expanduser("~/.local/share/anime-cli"),
+    ]
+    seen_dirs = set()
+    files_to_remove = ["anime.db", "anime.db-wal", "anime.db-shm", "history.json", "update_cache.json"]
+    for d in data_dirs:
+        abs_d = os.path.abspath(d)
+        if abs_d in seen_dirs or not os.path.isdir(abs_d):
+            continue
+        seen_dirs.add(abs_d)
+        for fname in files_to_remove:
+            fpath = os.path.join(abs_d, fname)
+            if not os.path.exists(fpath):
+                continue
+            try:
+                os.remove(fpath)
+                removed.append(f"Removed {fname} ({fpath})")
+            except OSError as exc:
+                logger.debug("Failed to remove %s: %s", fpath, exc)
+    return removed
+
+
+def _clean_temp_player_files() -> int:
+    import glob
+    import tempfile
+    temp_dir = tempfile.gettempdir()
+    patterns = [
+        os.path.join(temp_dir, "anime_cli_prog_*"),
+        os.path.join(temp_dir, "anime_cli_mpv_*"),
+        os.path.join(temp_dir, "anime_lite_prog_*"),
+        os.path.join(temp_dir, "anime_lite_mpv_*"),
+    ]
+    temp_count = 0
+    for pattern in patterns:
+        for tfile in glob.glob(pattern):
+            try:
+                os.remove(tfile)
+                temp_count += 1
+            except OSError as exc:
+                logger.debug("Failed to remove temp file %s: %s", tfile, exc)
+    return temp_count
+
+
 def cmd_clear_data(force: bool = False):
     banner()
     print(f"{C_BOLD}🗑️  Clear All Saved CLI Player Data{C_RESET}\n")
@@ -516,64 +565,21 @@ def cmd_clear_data(force: bool = False):
             print(f"\n{C_DIM}Action cancelled.{C_RESET}\n")
             return
 
-    cleared = []
-
-    # 1. Reset / Clear DB records
+    cleared: List[str] = []
     try:
-        import db
         counts = asyncio.run(db.clear_all_data())
         cleared.append(f"Cleared database tables (watch_progress: {counts.get('watch_progress', 0)}, watchlist: {counts.get('watchlist', 0)})")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("DB clear_all_data skipped: %s", exc)
 
-    # 2. Files to remove in XDG_DATA_HOME/anime-cli and ~/.local/share/anime-cli
-    user_data_dir = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-    data_dirs = [
-        os.path.join(user_data_dir, "anime-cli"),
-        os.path.expanduser("~/.local/share/anime-cli")
-    ]
-    seen_dirs = set()
-    for d in data_dirs:
-        abs_d = os.path.abspath(d)
-        if abs_d in seen_dirs or not os.path.isdir(abs_d):
-            continue
-        seen_dirs.add(abs_d)
+    cleared.extend(_remove_data_files())
 
-        files_to_remove = ["anime.db", "anime.db-wal", "anime.db-shm", "history.json", "update_cache.json"]
-        for fname in files_to_remove:
-            fpath = os.path.join(abs_d, fname)
-            if os.path.exists(fpath):
-                try:
-                    os.remove(fpath)
-                    cleared.append(f"Removed {fname} ({fpath})")
-                except Exception:
-                    pass
-
-    # Reset DB state so subsequent operations reinitialize cleanly
     try:
-        import db
         db.reset_db_state()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("DB reset_db_state skipped: %s", exc)
 
-    # 3. Clean any temp files from /tmp
-    import glob
-    import tempfile
-    temp_dir = tempfile.gettempdir()
-    temp_patterns = [
-        os.path.join(temp_dir, "anime_cli_prog_*"),
-        os.path.join(temp_dir, "anime_cli_mpv_*"),
-        os.path.join(temp_dir, "anime_lite_prog_*"),
-        os.path.join(temp_dir, "anime_lite_mpv_*"),
-    ]
-    temp_count = 0
-    for pattern in temp_patterns:
-        for tfile in glob.glob(pattern):
-            try:
-                os.remove(tfile)
-                temp_count += 1
-            except Exception:
-                pass
+    temp_count = _clean_temp_player_files()
     if temp_count > 0:
         cleared.append(f"Cleaned {temp_count} temporary player session file(s)")
 
@@ -582,54 +588,93 @@ def cmd_clear_data(force: bool = False):
         for item in cleared:
             print(f"  • {item}")
     else:
-        print(f"  • No existing saved data files were found (already clean).")
+        print("  • No existing saved data files were found (already clean).")
     print(f"\n{C_BOLD}Your CLI players are now in a fresh state.{C_RESET}\n")
 
 # -----------------------------------------------------------------------------
 # COMMAND: build-apk (Build Shinsei Android APK with Gradle & Optional ADB Install)
 # -----------------------------------------------------------------------------
-def cmd_build_apk(release: bool = True, install: bool = False):
-    banner()
-    android_candidates = [
-        os.path.join(BASE_DIR, "android"),
-        os.path.join(os.getcwd(), "android"),
-    ]
-    # Check parent directories from cwd
+def _find_android_dir() -> Optional[str]:
+    candidates = [os.path.join(BASE_DIR, "android"), os.path.join(os.getcwd(), "android")]
     cur = os.getcwd()
     for _ in range(4):
         cand = os.path.join(cur, "android")
-        if cand not in android_candidates:
-            android_candidates.append(cand)
+        if cand not in candidates:
+            candidates.append(cand)
         parent = os.path.dirname(cur)
         if parent == cur:
             break
         cur = parent
-
-    android_dir = None
-    for cand in android_candidates:
+    for cand in candidates:
         if os.path.isdir(cand) and os.path.exists(os.path.join(cand, "gradlew")):
-            android_dir = cand
-            break
+            return cand
+    return None
 
+
+def _install_apk_via_adb(out_apk_path: str, install: bool) -> None:
+    if not install and not shutil.which("adb"):
+        return
+    if not install:
+        try:
+            ans = input(f"\n{C_CYAN}Would you like to install the APK to your connected phone now? (Y/n): {C_RESET}").strip().lower()
+            install = ans in ("", "y", "yes")
+        except (KeyboardInterrupt, EOFError):
+            return
+    if not install or not os.path.exists(out_apk_path):
+        return
+
+    adb_bin = shutil.which("adb")
+    if not adb_bin:
+        print(f"{C_RED}ADB not found in PATH. Install with: sudo apt install adb{C_RESET}")
+        return
+
+    print(f"\n{C_CYAN}Checking connected devices via ADB...{C_RESET}")
+    res = subprocess.run([adb_bin, "devices"], capture_output=True, text=True)
+    lines = [l for l in res.stdout.strip().split("\n")[1:] if l.strip() and "\tdevice" in l]
+    if not lines:
+        print(f"{C_GOLD}No authorized device found via ADB. Connect your phone with USB debugging enabled.{C_RESET}")
+        return
+
+    dev_id = lines[0].split()[0]
+    print(f"{C_GREEN}Found connected device: {dev_id}{C_RESET}")
+    print(f"{C_CYAN}Installing APK (check your phone screen if 'Install via USB' appears)...{C_RESET}")
+    i_ret = subprocess.run([adb_bin, "-s", dev_id, "install", "-r", "-d", "-g", out_apk_path], capture_output=True, text=True)
+    output_msg = (i_ret.stdout + " " + i_ret.stderr).strip()
+
+    if i_ret.returncode == 0 and "INSTALL_FAILED" not in output_msg.upper():
+        print(f"\n{C_GREEN}{C_BOLD}✓ Shinsei Anime app successfully installed on {dev_id}!{C_RESET}")
+        subprocess.run([adb_bin, "-s", dev_id, "shell", "am", "start", "-n", "com.shinsei.anime/.ui.MainActivity"], capture_output=True)
+        print(f"{C_CYAN}  • Launched Shinsei Anime on your phone!{C_RESET}\n")
+        return
+
+    if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in output_msg:
+        print(f"{C_YELLOW}Signature mismatch with existing app. Performing clean re-install...{C_RESET}")
+        subprocess.run([adb_bin, "-s", dev_id, "uninstall", "com.shinsei.anime"], capture_output=True)
+        i_ret2 = subprocess.run([adb_bin, "-s", dev_id, "install", "-r", "-g", out_apk_path], capture_output=True, text=True)
+        if i_ret2.returncode == 0 and "INSTALL_FAILED" not in (i_ret2.stdout + i_ret2.stderr).upper():
+            print(f"\n{C_GREEN}{C_BOLD}✓ Re-install successful!{C_RESET}")
+            subprocess.run([adb_bin, "-s", dev_id, "shell", "am", "start", "-n", "com.shinsei.anime/.ui.MainActivity"], capture_output=True)
+            print(f"{C_CYAN}  • Launched Shinsei Anime on your phone!{C_RESET}\n")
+        else:
+            print(f"\n{C_RED}ADB installation failed after uninstall: {i_ret2.stderr or i_ret2.stdout}{C_RESET}\n")
+    else:
+        print(f"\n{C_RED}ADB installation failed: {output_msg}{C_RESET}")
+        print(f"{C_YELLOW}Tip: Ensure phone screen is unlocked and 'Install via USB' is allowed in Developer Options.{C_RESET}\n")
+
+
+def cmd_build_apk(release: bool = True, install: bool = False):
+    banner()
+    android_dir = _find_android_dir()
     if not android_dir:
         print(f"{C_RED}Error: Android project directory not found.{C_RESET}")
         print(f"{C_YELLOW}Ensure you run this command inside the anime-cli repository containing the 'android/' folder.{C_RESET}")
         return
-
-    gradlew_path = os.path.join(android_dir, "gradlew")
-
-    # Check Java
     if not shutil.which("java"):
         print(f"{C_RED}Error: Java (JDK 17+) is required to compile the Android app.{C_RESET}")
         print(f"Install JDK with: {C_BOLD}sudo apt install -y openjdk-17-jdk{C_RESET}")
         return
 
-    # 1. Sync config.json into android assets so app stays synchronized with CLI
-    config_candidates = [
-        os.path.join(BASE_DIR, "config.json"),
-        os.path.join(os.getcwd(), "config.json"),
-    ]
-    for c_path in config_candidates:
+    for c_path in (os.path.join(BASE_DIR, "config.json"), os.path.join(os.getcwd(), "config.json")):
         if os.path.isfile(c_path):
             assets_dir = os.path.join(android_dir, "app/src/main/assets")
             os.makedirs(assets_dir, exist_ok=True)
@@ -637,28 +682,22 @@ def cmd_build_apk(release: bool = True, install: bool = False):
             print(f"  • {C_BOLD}Config Sync:{C_RESET} {C_GREEN}config.json synced into Android assets{C_RESET}")
             break
 
-    os.chmod(gradlew_path, 0o755)
-
+    os.chmod(os.path.join(android_dir, "gradlew"), 0o755)
     build_type = "Release (R8 Minified)" if release else "Debug"
     gradle_task = "assembleRelease" if release else "assembleDebug"
-    out_apk_rel = (
-        "app/build/outputs/apk/release/app-release.apk"
-        if release
-        else "app/build/outputs/apk/debug/app-debug.apk"
-    )
+    out_apk_rel = "app/build/outputs/apk/release/app-release.apk" if release else "app/build/outputs/apk/debug/app-debug.apk"
     out_apk_path = os.path.join(android_dir, out_apk_rel)
 
     print(f"{C_BOLD}🚀 Compiling Shinsei Anime Android App ({build_type})...{C_RESET}")
     print(f"  • {C_BOLD}Gradle Task:{C_RESET} {C_CYAN}./gradlew {gradle_task}{C_RESET}")
     print(f"  • {C_BOLD}Directory:{C_RESET}   {android_dir}\n")
 
-    cmd = ["./gradlew", gradle_task]
     try:
-        ret = subprocess.run(cmd, cwd=android_dir)
+        ret = subprocess.run(["./gradlew", gradle_task], cwd=android_dir)
         if ret.returncode != 0:
             print(f"\n{C_RED}{C_BOLD}✗ Build failed with exit code {ret.returncode}{C_RESET}")
             return
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         print(f"\n{C_RED}{C_BOLD}✗ Build execution error: {e}{C_RESET}")
         return
 
@@ -670,440 +709,343 @@ def cmd_build_apk(release: bool = True, install: bool = False):
     else:
         print(f"\n{C_GREEN}{C_BOLD}✓ Build finished successfully.{C_RESET}")
 
-    # Optional ADB install
-    if install or shutil.which("adb"):
-        if not install:
-            try:
-                ans = input(f"\n{C_CYAN}Would you like to install the APK to your connected phone now? (Y/n): {C_RESET}").strip().lower()
-                install = (ans in ("", "y", "yes"))
-            except (KeyboardInterrupt, EOFError):
-                install = False
-
-        if install and os.path.exists(out_apk_path):
-            adb_bin = shutil.which("adb")
-            if not adb_bin:
-                print(f"{C_RED}ADB not found in PATH. Install with: sudo apt install adb{C_RESET}")
-                return
-
-            print(f"\n{C_CYAN}Checking connected devices via ADB...{C_RESET}")
-            res = subprocess.run([adb_bin, "devices"], capture_output=True, text=True)
-            lines = [l for l in res.stdout.strip().split("\n")[1:] if l.strip() and "\tdevice" in l]
-            if not lines:
-                print(f"{C_GOLD}No authorized device found via ADB. Connect your phone with USB debugging enabled.{C_RESET}")
-                return
-
-            dev_id = lines[0].split()[0]
-            print(f"{C_GREEN}Found connected device: {dev_id}{C_RESET}")
-            print(f"{C_CYAN}Installing APK (check your phone screen if 'Install via USB' appears)...{C_RESET}")
-            install_cmd = [adb_bin, "-s", dev_id, "install", "-r", "-d", "-g", out_apk_path]
-            i_ret = subprocess.run(install_cmd, capture_output=True, text=True)
-            output_msg = (i_ret.stdout + " " + i_ret.stderr).strip()
-
-            if i_ret.returncode == 0 and "INSTALL_FAILED" not in output_msg.upper():
-                print(f"\n{C_GREEN}{C_BOLD}✓ Shinsei Anime app successfully installed on {dev_id}!{C_RESET}")
-                # Start app
-                subprocess.run([adb_bin, "-s", dev_id, "shell", "am", "start", "-n", "com.shinsei.anime/.ui.MainActivity"], capture_output=True)
-                print(f"{C_CYAN}  • Launched Shinsei Anime on your phone!{C_RESET}\n")
-            else:
-                if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in output_msg:
-                    print(f"{C_YELLOW}Signature mismatch with existing app. Performing clean re-install...{C_RESET}")
-                    subprocess.run([adb_bin, "-s", dev_id, "uninstall", "com.shinsei.anime"], capture_output=True)
-                    i_ret2 = subprocess.run([adb_bin, "-s", dev_id, "install", "-r", "-g", out_apk_path], capture_output=True, text=True)
-                    if i_ret2.returncode == 0 and "INSTALL_FAILED" not in (i_ret2.stdout + i_ret2.stderr).upper():
-                        print(f"\n{C_GREEN}{C_BOLD}✓ Re-install successful!{C_RESET}")
-                        subprocess.run([adb_bin, "-s", dev_id, "shell", "am", "start", "-n", "com.shinsei.anime/.ui.MainActivity"], capture_output=True)
-                        print(f"{C_CYAN}  • Launched Shinsei Anime on your phone!{C_RESET}\n")
-                    else:
-                        print(f"\n{C_RED}ADB installation failed after uninstall: {i_ret2.stderr or i_ret2.stdout}{C_RESET}\n")
-                else:
-                    print(f"\n{C_RED}ADB installation failed: {output_msg}{C_RESET}")
-                    print(f"{C_YELLOW}Tip: Ensure phone screen is unlocked and 'Install via USB' is allowed in Developer Options.{C_RESET}\n")
+    _install_apk_via_adb(out_apk_path, install)
 
 # -----------------------------------------------------------------------------
 # COMMAND: terminal player (The 10x better ani-cli)
 # -----------------------------------------------------------------------------
+async def _resolve_continue_watching(kyoto: KyotoResolver):
+    items = await db.get_continue_watching(limit=1)
+    if not items:
+        print(f"{C_RED}No watch history found. Please search for an anime title.{C_RESET}")
+        return None
+    last = items[0]
+    anime_id = str(last.get("anime_id"))
+    anime_title = last.get("anime_title") or f"Anime #{anime_id}"
+    anime_poster = last.get("anime_poster", "")
+    last_ep_id = str(last.get("ep_id", ""))
+    last_ep_num = str(last.get("ep_num", "1"))
+    last_pos = float(last.get("position", 0.0))
+    last_dur = float(last.get("duration", 0.0))
+
+    print(f"\n{C_GREEN}Found Continue Watching: {C_BOLD}{anime_title}{C_RESET}")
+    print(f"{C_CYAN}Fetching episode list...{C_RESET}")
+    episodes = await kyoto.get_episodes(anime_id)
+    if not episodes:
+        print(f"{C_RED}No episodes available for this title.{C_RESET}")
+        return None
+
+    cur_idx = next(
+        (idx for idx, ep in enumerate(episodes) if str(ep.get("id")) == last_ep_id or str(ep.get("num")) == last_ep_num),
+        0,
+    )
+    is_completed = (last_dur > 0 and (last_pos / last_dur) >= 0.90) or (last_pos >= 1200 and (last_dur - last_pos) <= 60)
+    if is_completed and cur_idx + 1 < len(episodes):
+        cur_idx += 1
+        episode = episodes[cur_idx]
+        resume_position = 0.0
+        print(f"{C_GOLD}▶ Episode {last_ep_num} was completed. Starting Episode {episode.get('num', cur_idx + 1)}{C_RESET}")
+    else:
+        episode = episodes[cur_idx]
+        resume_position = last_pos
+        print(f"{C_GOLD}▶ Resuming Episode {episode.get('num', last_ep_num)} at {int(resume_position // 60):02d}:{int(resume_position % 60):02d}{C_RESET}")
+
+    return anime_id, anime_title, anime_poster, episodes, cur_idx, resume_position
+
+
+async def _select_anime_interactive(anilab: AnilabClient, query: Optional[str]):
+    if not query:
+        query = input(f"{C_ORANGE}{C_BOLD}Search Anime > {C_RESET}").strip()
+        if not query:
+            print("No query entered. Exiting.")
+            return None
+    print(f"\n{C_CYAN}Searching catalog for '{query}'...{C_RESET}")
+    results = await anilab.search(query)
+    if not results:
+        print(f"{C_RED}No anime found matching '{query}'.{C_RESET}")
+        return None
+    if len(results) == 1:
+        return results[0]
+    options = []
+    for p in results:
+        title = p.get("title") or f"Anime #{p.get('id')}"
+        typ = p.get("type") or "TV"
+        sc = f"★{p.get('score')}" if p.get("score") else ""
+        options.append(f"{title} ({typ}) {sc}".strip())
+    sel_idx = fzf_select(options, prompt="Select Anime > ")
+    return results[sel_idx] if sel_idx is not None else None
+
+
+def _format_episode_options(episodes: List[Dict[str, Any]], prog_map: Dict[str, Any]) -> List[str]:
+    ep_options: List[str] = []
+    for e in episodes:
+        num = str(e.get("num", "?"))
+        name = e.get("name") or f"Episode {num}"
+        tag = ""
+        p = prog_map.get(str(e.get("id")))
+        if p:
+            pos = float(p.get("position", 0.0))
+            dur = float(p.get("duration", 0.0))
+            if dur > 0 and (pos / dur) >= 0.88:
+                tag = " [WATCHED]"
+            elif pos > 10:
+                tag = f" [{int(pos // 60):02d}:{int(pos % 60):02d}]"
+        ep_options.append(f"#{num} - {name}{tag}")
+    return ep_options
+
+
+def _find_episode_index(episodes: List[Dict[str, Any]], ep_num: Optional[int]) -> int:
+    for idx, e in enumerate(episodes):
+        if str(e.get("num")) == str(ep_num):
+            return idx
+    return 0
+
+
+async def _run_batch_download(
+    kyoto: KyotoResolver,
+    anime_id: str,
+    anime_title: str,
+    episodes: List[Dict[str, Any]],
+    ep_options: List[str],
+    ep_num: Optional[int],
+    dub_pref: Optional[bool],
+) -> None:
+    if ep_num is not None:
+        download_indices = [_find_episode_index(episodes, ep_num)]
+    else:
+        download_indices = fzf_multi_select(
+            ep_options,
+            prompt="Select Episode(s) to download (TAB to select multiple, Enter to confirm) > ",
+        )
+        if not download_indices:
+            print("No episodes selected for download.")
+            return
+
+    active_dub_pref = dub_pref
+    if active_dub_pref is None:
+        first_ep = episodes[download_indices[0]]
+        probe_servers = await kyoto.get_servers(anime_id, str(first_ep.get("id")))
+        has_sub = any(s.get("lang") == "sub" for s in probe_servers)
+        has_dub = any(s.get("lang") == "dub" for s in probe_servers)
+        if has_sub and has_dub:
+            choice = fzf_select(["🇯🇵 SUB - Japanese Audio with Subtitles", "🇺🇸 DUB - English Audio"], prompt="Choose Audio for Download(s) > ")
+            active_dub_pref = choice == 1
+        else:
+            active_dub_pref = has_dub
+
+    successful_downloads = []
+    safe_title = "".join(c for c in anime_title if c.isalnum() or c in " -_").strip()
+    for item_idx, ep_idx in enumerate(download_indices, 1):
+        cur_ep = episodes[ep_idx]
+        c_ep_id = str(cur_ep.get("id"))
+        c_ep_num = str(cur_ep.get("num", ep_idx + 1))
+        c_ep_name = cur_ep.get("name") or f"Episode {c_ep_num}"
+
+        print(f"\n{C_BOLD}{C_GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{C_RESET}")
+        print(f"{C_BOLD}📥 [{item_idx}/{len(download_indices)}] Downloading: #{c_ep_num} - {c_ep_name}{C_RESET}")
+        print(f"{C_BOLD}{C_GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{C_RESET}")
+
+        servers = await kyoto.get_servers(anime_id, c_ep_id)
+        if not servers:
+            print(f"{C_RED}No servers found for Episode {c_ep_num}. Skipping.{C_RESET}")
+            continue
+        subs = [s for s in servers if s.get("lang") == "sub"]
+        dubs = [s for s in servers if s.get("lang") == "dub"]
+        sel_srv = dubs[0] if (active_dub_pref and dubs) else (subs[0] if (not active_dub_pref and subs) else servers[0])
+
+        stream_res = await kyoto.resolve_stream(anime_id, sel_srv.get("id"))
+        stream_url = stream_res.get("url")
+        if not stream_url:
+            print(f"{C_RED}Failed to resolve stream for Episode {c_ep_num}. Skipping.{C_RESET}")
+            continue
+
+        filename = f"{safe_title} - Ep {c_ep_num}.mp4"
+        print(f"{C_ORANGE}Saving 1080p MP4 to '{filename}' via FFmpeg...{C_RESET}")
+        ret = subprocess.run([
+            "ffmpeg", "-y", "-headers", "Referer: https://play.app/\r\n",
+            "-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", filename,
+        ])
+        if ret.returncode == 0:
+            print(f"{C_GREEN}✓ Successfully downloaded: {filename}{C_RESET}")
+            successful_downloads.append(filename)
+        else:
+            print(f"{C_RED}FFmpeg download failed for Episode {c_ep_num}.{C_RESET}")
+
+    print(f"\n{C_BOLD}{C_GREEN}🎉 Batch download finished! ({len(successful_downloads)}/{len(download_indices)} episodes downloaded successfully){C_RESET}\n")
+
+
+def _select_episode_server(servers: List[Dict[str, Any]], active_dub_pref: Optional[bool]) -> tuple[Dict[str, Any], Optional[bool]]:
+    from collections import OrderedDict
+    subs = [s for s in servers if s.get("lang") == "sub"]
+    dubs = [s for s in servers if s.get("lang") == "dub"]
+    lang_groups: Dict[str, List[Dict[str, Any]]] = OrderedDict()
+    for s in servers:
+        lang_groups.setdefault(s.get("lang_code") or s.get("lang", "sub"), []).append(s)
+
+    if active_dub_pref is True:
+        if dubs:
+            print(f"{C_GOLD}Using English Dub{C_RESET}")
+            return dubs[0], True
+        print(f"{C_RED}English Dub unavailable for this episode. Falling back to Japanese Sub.{C_RESET}")
+        return (subs[0] if subs else servers[0]), True
+
+    if active_dub_pref is False:
+        jpn_subs = [s for s in subs if s.get("lang_code") == "jpn"]
+        if jpn_subs:
+            print(f"{C_GOLD}Using Japanese Sub{C_RESET}")
+            return jpn_subs[0], False
+        if subs:
+            print(f"{C_GOLD}Using {subs[0].get('flag', '')} {subs[0].get('language', 'Sub')}{C_RESET}")
+            return subs[0], False
+        print(f"{C_RED}Japanese Sub unavailable for this episode. Falling back to English Dub.{C_RESET}")
+        return (dubs[0] if dubs else servers[0]), False
+
+    if len(lang_groups) > 2:
+        lang_keys = list(lang_groups.keys())
+        audio_opts = [
+            f"{lang_groups[lc][0].get('flag', '')} {lang_groups[lc][0].get('language', lc.upper())} "
+            f"({'DUB' if lang_groups[lc][0].get('lang') == 'dub' else 'SUB'}) — {len(lang_groups[lc])} server{'s' if len(lang_groups[lc]) > 1 else ''}"
+            for lc in lang_keys
+        ]
+        choice = fzf_select(audio_opts, prompt="Choose Language > ")
+        chosen_group = lang_groups[lang_keys[choice or 0]]
+        return chosen_group[0], (chosen_group[0].get("lang") == "dub")
+
+    if subs and dubs:
+        audio_opts = [
+            f"🇯🇵 SUB - Japanese Audio with Subtitles ({len(subs)} server{'s' if len(subs) > 1 else ''})",
+            f"🇺🇸 DUB - English Audio ({len(dubs)} server{'s' if len(dubs) > 1 else ''})",
+        ]
+        choice = fzf_select(audio_opts, prompt="Choose Audio > ")
+        return (dubs[0], True) if choice == 1 else (subs[0], False)
+
+    if dubs:
+        print(f"{C_GOLD}Audio: English DUB (only option available){C_RESET}")
+        return dubs[0], True
+
+    print(f"{C_GOLD}Audio: Japanese SUB (only option available){C_RESET}")
+    return (subs[0] if subs else servers[0]), False
+
+
+async def _resolve_stream_candidate(
+    kyoto: KyotoResolver, anime_id: str, servers: List[Dict[str, Any]], selected_server: Dict[str, Any]
+) -> Optional[str]:
+    selected_lang = selected_server.get("lang")
+    selected_lang_code = selected_server.get("lang_code", "")
+    stream_candidates = [selected_server] + [
+        s for s in servers if s.get("lang_code") == selected_lang_code and s.get("id") != selected_server.get("id")
+    ] + [
+        s for s in servers if s.get("lang") == selected_lang and s.get("lang_code") != selected_lang_code and s.get("id") != selected_server.get("id")
+    ]
+    selected_lang_name = selected_server.get("language", selected_lang or "audio")
+    for candidate in stream_candidates:
+        print(f"{C_CYAN}Extracting 1080p HLS stream from {candidate.get('name')}...{C_RESET}")
+        try:
+            resolved = await kyoto.resolve_stream(anime_id, candidate.get("id"))
+            if resolved.get("url"):
+                return resolved["url"]
+        except Exception as e:
+            print(f"{C_YELLOW}Server failed, trying another {selected_lang_name} server: {e}{C_RESET}")
+    return None
+
+
 async def cmd_terminal(
-    query: Optional[str] = None, 
-    dub_pref: Optional[bool] = None, 
-    continue_last: bool = False, 
+    query: Optional[str] = None,
+    dub_pref: Optional[bool] = None,
+    continue_last: bool = False,
     download: bool = False,
     ep_num: Optional[int] = None,
-    player_override: Optional[str] = None
+    player_override: Optional[str] = None,
 ):
     anilab = AnilabClient()
     kyoto = KyotoResolver()
-
-    anime_id = None
-    anime_title = None
-    anime_poster = ""
-    episode = None
-    episodes = []
     resume_position = 0.0
 
-    # 1. Continue watching mode
     if continue_last:
-        items = await db.get_continue_watching(limit=1)
-        if not items:
-            print(f"{C_RED}No watch history found. Please search for an anime title.{C_RESET}")
+        resolved = await _resolve_continue_watching(kyoto)
+        if not resolved:
             return
-        last = items[0]
-        anime_id = str(last.get("anime_id"))
-        anime_title = last.get("anime_title") or f"Anime #{anime_id}"
-        anime_poster = last.get("anime_poster", "")
-        last_ep_id = str(last.get("ep_id", ""))
-        last_ep_num = str(last.get("ep_num", "1"))
-        last_pos = float(last.get("position", 0.0))
-        last_dur = float(last.get("duration", 0.0))
-
-        print(f"\n{C_GREEN}Found Continue Watching: {C_BOLD}{anime_title}{C_RESET}")
-        print(f"{C_CYAN}Fetching episode list...{C_RESET}")
-        episodes = await kyoto.get_episodes(anime_id)
-        if not episodes:
-            print(f"{C_RED}No episodes available for this title.{C_RESET}")
+        anime_id, anime_title, anime_poster, episodes, cur_idx, resume_position = resolved
+    else:
+        anime = await _select_anime_interactive(anilab, query)
+        if not anime:
             return
-
-        # Locate last watched episode
-        cur_idx = 0
-        for idx, ep in enumerate(episodes):
-            if str(ep.get("id")) == last_ep_id or str(ep.get("num")) == last_ep_num:
-                cur_idx = idx
-                break
-
-        # Check if last watched episode was completed (>= 90% or within 60s of end)
-        is_completed = (last_dur > 0 and (last_pos / last_dur) >= 0.90) or (last_pos >= 1200 and (last_dur - last_pos) <= 60)
-        if is_completed and cur_idx + 1 < len(episodes):
-            cur_idx += 1
-            episode = episodes[cur_idx]
-            resume_position = 0.0
-            print(f"{C_GOLD}▶ Episode {last_ep_num} was completed. Starting Episode {episode.get('num', cur_idx+1)}{C_RESET}")
-        else:
-            episode = episodes[cur_idx]
-            resume_position = last_pos
-            mins = int(resume_position // 60)
-            secs = int(resume_position % 60)
-            print(f"{C_GOLD}▶ Resuming Episode {episode.get('num', last_ep_num)} at {mins:02d}:{secs:02d}{C_RESET}")
-
-    # 2. Search & Select Mode
-    if not episode:
-        if not query:
-            query = input(f"{C_ORANGE}{C_BOLD}Search Anime > {C_RESET}").strip()
-            if not query:
-                print("No query entered. Exiting.")
-                return
-
-        print(f"\n{C_CYAN}Searching catalog for '{query}'...{C_RESET}")
-        results = await anilab.search(query)
-        if not results:
-            print(f"{C_RED}No anime found matching '{query}'.{C_RESET}")
-            return
-
-        if len(results) == 1:
-            anime = results[0]
-        else:
-            options = []
-            for p in results:
-                t = p.get('title') or f"Anime #{p.get('id')}"
-                typ = p.get('type') or 'TV'
-                sc = f"★{p.get('score')}" if p.get('score') else ""
-                options.append(f"{t} ({typ}) {sc}".strip())
-
-            sel_idx = fzf_select(options, prompt="Select Anime > ")
-            if sel_idx is None:
-                return
-            anime = results[sel_idx]
-
         anime_id = str(anime.get("id"))
         anime_title = anime.get("title") or f"Anime {anime_id}"
         anime_poster = anime.get("poster", "")
         print(f"\n{C_GREEN}Selected: {C_BOLD}{anime_title}{C_RESET}")
-
-        # Fetch episodes
         print(f"{C_CYAN}Fetching episode list...{C_RESET}")
         episodes = await kyoto.get_episodes(anime_id)
         if not episodes:
             print(f"{C_RED}No episodes available for this title.{C_RESET}")
             return
 
-        # Fetch saved progress to show tags in episode list
         prog_map = await db.get_anime_progress(anime_id)
+        ep_options = _format_episode_options(episodes, prog_map)
 
-        ep_options = []
-        for e in episodes:
-            num = str(e.get('num', '?'))
-            name = e.get('name') or f"Episode {num}"
-            tag = ""
-            p = prog_map.get(str(e.get("id")))
-            if p:
-                pos = float(p.get("position", 0.0))
-                dur = float(p.get("duration", 0.0))
-                if dur > 0 and (pos / dur) >= 0.88:
-                    tag = " [WATCHED]"
-                elif pos > 10:
-                    tag = f" [{int(pos//60):02d}:{int(pos%60):02d}]"
-            ep_options.append(f"#{num} - {name}{tag}")
-
-        # Download mode: multi-select or range download
         if download:
-            if ep_num is not None:
-                match_idx = None
-                for idx, e in enumerate(episodes):
-                    if str(e.get("num")) == str(ep_num):
-                        match_idx = idx
-                        break
-                download_indices = [match_idx if match_idx is not None else 0]
-            else:
-                download_indices = fzf_multi_select(
-                    ep_options, 
-                    prompt=f"Select Episode(s) to download (TAB to select multiple, Enter to confirm) > "
-                )
-                if not download_indices:
-                    print("No episodes selected for download.")
-                    return
-
-            # Ask audio preference ONCE for the whole batch if needed
-            active_dub_pref = dub_pref
-            if active_dub_pref is None:
-                first_ep = episodes[download_indices[0]]
-                probe_servers = await kyoto.get_servers(anime_id, str(first_ep.get("id")))
-                has_sub = any(s.get("lang") == "sub" for s in probe_servers)
-                has_dub = any(s.get("lang") == "dub" for s in probe_servers)
-                if has_sub and has_dub:
-                    audio_opts = [
-                        "🇯🇵 SUB - Japanese Audio with Subtitles",
-                        "🇺🇸 DUB - English Audio"
-                    ]
-                    choice = fzf_select(audio_opts, prompt="Choose Audio for Download(s) > ")
-                    active_dub_pref = (choice == 1)
-                elif has_dub:
-                    active_dub_pref = True
-                else:
-                    active_dub_pref = False
-
-            successful_downloads = []
-            for item_idx, ep_idx in enumerate(download_indices, 1):
-                cur_ep = episodes[ep_idx]
-                c_ep_id = str(cur_ep.get("id"))
-                c_ep_num = str(cur_ep.get("num", ep_idx + 1))
-                c_ep_name = cur_ep.get("name") or f"Episode {c_ep_num}"
-                
-                print(f"\n{C_BOLD}{C_GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{C_RESET}")
-                print(f"{C_BOLD}📥 [{item_idx}/{len(download_indices)}] Downloading: #{c_ep_num} - {c_ep_name}{C_RESET}")
-                print(f"{C_BOLD}{C_GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{C_RESET}")
-
-                servers = await kyoto.get_servers(anime_id, c_ep_id)
-                if not servers:
-                    print(f"{C_RED}No servers found for Episode {c_ep_num}. Skipping.{C_RESET}")
-                    continue
-
-                subs = [s for s in servers if s.get("lang") == "sub"]
-                dubs = [s for s in servers if s.get("lang") == "dub"]
-                
-                if active_dub_pref and dubs:
-                    sel_srv = dubs[0]
-                elif not active_dub_pref and subs:
-                    sel_srv = subs[0]
-                else:
-                    sel_srv = servers[0]
-
-                stream_res = await kyoto.resolve_stream(anime_id, sel_srv.get("id"))
-                stream_url = stream_res.get("url")
-                if not stream_url:
-                    print(f"{C_RED}Failed to resolve stream for Episode {c_ep_num}. Skipping.{C_RESET}")
-                    continue
-
-                safe_title = "".join(c for c in anime_title if c.isalnum() or c in " -_").strip()
-                filename = f"{safe_title} - Ep {c_ep_num}.mp4"
-                print(f"{C_ORANGE}Saving 1080p MP4 to '{filename}' via FFmpeg...{C_RESET}")
-                ffmpeg_cmd = [
-                    "ffmpeg", "-y", "-headers", "Referer: https://play.app/\r\n",
-                    "-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", filename
-                ]
-                ret = subprocess.run(ffmpeg_cmd)
-                if ret.returncode == 0:
-                    print(f"{C_GREEN}✓ Successfully downloaded: {filename}{C_RESET}")
-                    successful_downloads.append(filename)
-                else:
-                    print(f"{C_RED}FFmpeg download failed for Episode {c_ep_num}.{C_RESET}")
-
-            print(f"\n{C_BOLD}{C_GREEN}🎉 Batch download finished! ({len(successful_downloads)}/{len(download_indices)} episodes downloaded successfully){C_RESET}\n")
+            await _run_batch_download(kyoto, anime_id, anime_title, episodes, ep_options, ep_num, dub_pref)
             return
 
         if ep_num is not None:
-            match_idx = None
-            for idx, e in enumerate(episodes):
-                if str(e.get("num")) == str(ep_num):
-                    match_idx = idx
-                    break
-            ep_idx = match_idx if match_idx is not None else 0
+            cur_idx = _find_episode_index(episodes, ep_num)
         else:
             ep_idx = fzf_select(ep_options, prompt=f"Select Episode (1-{len(episodes)}) > ")
             if ep_idx is None:
                 return
+            cur_idx = ep_idx
 
-        cur_idx = ep_idx
-        episode = episodes[cur_idx]
-
-        # Check if selected episode has resume position
-        p = prog_map.get(str(episode.get("id")))
+        p = prog_map.get(str(episodes[cur_idx].get("id")))
         if p:
-            pos = float(p.get("position", 0.0))
-            dur = float(p.get("duration", 0.0))
+            pos, dur = float(p.get("position", 0.0)), float(p.get("duration", 0.0))
             if pos > 10 and (dur == 0 or (pos / dur) < 0.90):
                 resume_position = pos
-                mins = int(resume_position // 60)
-                secs = int(resume_position % 60)
-                print(f"{C_GOLD}▶ Saved progress found: resuming at {mins:02d}:{secs:02d}{C_RESET}")
+                print(f"{C_GOLD}▶ Saved progress found: resuming at {int(resume_position // 60):02d}:{int(resume_position % 60):02d}{C_RESET}")
 
     active_dub_pref = dub_pref
     while cur_idx < len(episodes):
         episode = episodes[cur_idx]
         ep_id = str(episode.get("id"))
-        ep_num = str(episode.get("num", cur_idx + 1))
-        ep_name = episode.get("name") or f"Episode {ep_num}"
-        print(f"\n{C_GREEN}{C_BOLD}Selected: #{ep_num} - {ep_name}{C_RESET}")
+        cur_ep_num = str(episode.get("num", cur_idx + 1))
+        ep_name = episode.get("name") or f"Episode {cur_ep_num}"
+        print(f"\n{C_GREEN}{C_BOLD}Selected: #{cur_ep_num} - {ep_name}{C_RESET}")
 
-        # Kick off AniSkip query concurrently in parallel with server extraction
-        aniskip_task = None
-        if not download:
-            ep_number_match = re.search(r"\d+", ep_num)
-            aniskip_task = asyncio.create_task(
-                aniskip.get_skip_times(anime_title, int(ep_number_match.group(0)) if ep_number_match else 1)
-            )
+        ep_number_match = re.search(r"\d+", cur_ep_num)
+        aniskip_task = asyncio.create_task(
+            aniskip.get_skip_times(anime_title, int(ep_number_match.group(0)) if ep_number_match else 1)
+        )
 
-        # Fetch Servers
         print(f"{C_CYAN}Resolving available stream servers...{C_RESET}")
         servers = await kyoto.get_servers(anime_id, ep_id)
         if not servers:
             print(f"{C_RED}No servers found for this episode.{C_RESET}")
             return
 
-        # Separate SUB and DUB, and group by language
-        subs = [s for s in servers if s.get("lang") == "sub"]
-        dubs = [s for s in servers if s.get("lang") == "dub"]
-
-        # Group servers by actual language code for multi-language support
-        from collections import OrderedDict
-        lang_groups = OrderedDict()
-        for s in servers:
-            lc = s.get("lang_code") or s.get("lang", "sub")
-            lang_groups.setdefault(lc, []).append(s)
-        has_multi_lang = len(lang_groups) > 2  # more than just jpn + eng
-
-        selected_server = None
-
-        # Handle language preference or prompt
-        if active_dub_pref is True:
-            if dubs:
-                selected_server = dubs[0]
-                print(f"{C_GOLD}Using English Dub{C_RESET}")
-            else:
-                print(f"{C_RED}English Dub unavailable for this episode. Falling back to Japanese Sub.{C_RESET}")
-                selected_server = subs[0] if subs else servers[0]
-        elif active_dub_pref is False:
-            # When set to sub and there are multiple sub languages, prefer Japanese
-            jpn_subs = [s for s in subs if s.get("lang_code") == "jpn"]
-            if jpn_subs:
-                selected_server = jpn_subs[0]
-                print(f"{C_GOLD}Using Japanese Sub{C_RESET}")
-            elif subs:
-                s = subs[0]
-                print(f"{C_GOLD}Using {s.get('flag', '')} {s.get('language', 'Sub')}{C_RESET}")
-                selected_server = s
-            else:
-                print(f"{C_RED}Japanese Sub unavailable for this episode. Falling back to English Dub.{C_RESET}")
-                selected_server = dubs[0] if dubs else servers[0]
-        else:
-            # Interactive prompt
-            if has_multi_lang:
-                # Multi-language: show all distinct languages with flags
-                audio_opts = []
-                lang_keys = []
-                for lc, group in lang_groups.items():
-                    sample = group[0]
-                    flag = sample.get("flag", "")
-                    lang_name = sample.get("language", lc.upper())
-                    kind = "DUB" if sample.get("lang") == "dub" else "SUB"
-                    audio_opts.append(f"{flag} {lang_name} ({kind}) — {len(group)} server{'s' if len(group)>1 else ''}")
-                    lang_keys.append(lc)
-                choice = fzf_select(audio_opts, prompt="Choose Language > ")
-                chosen_lc = lang_keys[choice]
-                chosen_group = lang_groups[chosen_lc]
-                selected_server = chosen_group[0]
-                # Remember preference for auto-play
-                if chosen_group[0].get("lang") == "dub":
-                    active_dub_pref = True
-                else:
-                    active_dub_pref = False
-            elif subs and dubs:
-                audio_opts = [
-                    f"🇯🇵 SUB - Japanese Audio with Subtitles ({len(subs)} server{'s' if len(subs)>1 else ''})",
-                    f"🇺🇸 DUB - English Audio ({len(dubs)} server{'s' if len(dubs)>1 else ''})"
-                ]
-                choice = fzf_select(audio_opts, prompt="Choose Audio > ")
-                if choice == 1:
-                    selected_server = dubs[0]
-                    active_dub_pref = True
-                else:
-                    selected_server = subs[0]
-                    active_dub_pref = False
-            elif dubs:
-                print(f"{C_GOLD}Audio: English DUB (only option available){C_RESET}")
-                selected_server = dubs[0]
-                active_dub_pref = True
-            else:
-                print(f"{C_GOLD}Audio: Japanese SUB (only option available){C_RESET}")
-                selected_server = subs[0] if subs else servers[0]
-                active_dub_pref = False
-
-        selected_lang = selected_server.get("lang")
-        selected_lang_code = selected_server.get("lang_code", "")
-        # Prefer same-language fallback servers (e.g. other Korean servers, not Japanese)
-        stream_candidates = [selected_server] + [
-            server for server in servers
-            if server.get("lang_code") == selected_lang_code and server.get("id") != selected_server.get("id")
-        ]
-        # Also add same sub/dub type as a secondary fallback
-        stream_candidates += [
-            server for server in servers
-            if server.get("lang") == selected_lang and server.get("lang_code") != selected_lang_code and server.get("id") != selected_server.get("id")
-        ]
-        stream_res = None
-        selected_lang_name = selected_server.get("language", selected_lang or "audio")
-        for candidate in stream_candidates:
-            print(f"{C_CYAN}Extracting 1080p HLS stream from {candidate.get('name')}...{C_RESET}")
-            try:
-                resolved = await kyoto.resolve_stream(anime_id, candidate.get("id"))
-                if resolved.get("url"):
-                    selected_server = candidate
-                    stream_res = resolved
-                    break
-            except Exception as e:
-                print(f"{C_YELLOW}Server failed, trying another {selected_lang_name} server: {e}{C_RESET}")
-        stream_url = stream_res.get("url") if stream_res else None
+        selected_server, active_dub_pref = _select_episode_server(servers, active_dub_pref)
+        stream_url = await _resolve_stream_candidate(kyoto, anime_id, servers, selected_server)
         if not stream_url:
             print(f"{C_RED}Failed to resolve video stream.{C_RESET}")
             return
 
-        # AniSkip Integration: Auto-Skip Openings in MPV
-        skip_data = {}
-        if aniskip_task:
-            try:
-                skip_data = await aniskip_task
-            except Exception:
-                skip_data = {}
+        try:
+            skip_data = await aniskip_task
+        except Exception as exc:
+            logger.debug("AniSkip task failed: %s", exc)
+            skip_data = {}
 
-        # Launch player (multi-platform: Termux Android, Windows, Linux, macOS)
         import player
         final_pos, final_dur = player.play_stream(
             stream_url=stream_url,
             anime_title=anime_title,
-            ep_num=ep_num,
+            ep_num=cur_ep_num,
             anime_id=anime_id,
             ep_id=ep_id,
             resume_position=resume_position,
             skip_data=skip_data,
-            player_override=player_override
+            player_override=player_override,
         )
+
+        ep_num = cur_ep_num
 
         # Save actual watch progress to SQLite
         if final_pos > 5 and final_dur > 0:
@@ -1198,76 +1140,73 @@ def show_help():
 # -----------------------------------------------------------------------------
 # Main Interactive Menu
 # -----------------------------------------------------------------------------
+def _wait_menu_return() -> bool:
+    try:
+        input(f"\n{C_ORANGE}Press Enter to return to menu...{C_RESET}")
+        return True
+    except (KeyboardInterrupt, EOFError):
+        return False
+
+
+async def _run_binge_menu() -> None:
+    from anilab.binge import run_binge_match
+    title = await run_binge_match()
+    if title:
+        await cmd_terminal(query=title, ep_num=1)
+
+
+async def _run_schedule_menu() -> None:
+    from anilab.schedule import run_schedule_radar
+    res = await run_schedule_radar()
+    if res:
+        title, ep = res
+        await cmd_terminal(query=title, ep_num=ep)
+
+
 async def interactive_menu():
+    menu_options = [
+        "🔍 Search & Watch Anime",
+        "⚡ P2P Mobile Sync & Init (QR code for Shinsei App) [-s]",
+        "📱 Build Shinsei Android APK (--build-apk)",
+        "🔄 Check & Install Updates (--update)",
+        "🎲 Binge Roulette (Quick 3-Question Match)",
+        "📅 Today's Airing Radar (Live Release Schedule)",
+        "▶ Continue Watching (Resume last episode)",
+        "📥 Download Episode (1080p MP4 via FFmpeg)",
+        "🎬 Configure Video Player (--config-player)",
+        "🗑️ Clear All Saved Data (--clear-data)",
+        "❓ Help & Shortcuts Guide",
+        "❌ Exit",
+    ]
+    async_actions = {
+        0: lambda: cmd_terminal(),
+        4: _run_binge_menu,
+        5: _run_schedule_menu,
+        6: lambda: cmd_terminal(continue_last=True),
+        7: lambda: cmd_terminal(download=True),
+    }
+    sync_exit_actions = {1: cmd_sync, 2: cmd_build_apk, 3: cmd_update}
+
     while True:
         banner()
-        menu_options = [
-            "🔍 Search & Watch Anime",
-            "⚡ P2P Mobile Sync & Init (QR code for Shinsei App) [-s]",
-            "📱 Build Shinsei Android APK (--build-apk)",
-            "🔄 Check & Install Updates (--update)",
-            "🎲 Binge Roulette (Quick 3-Question Match)",
-            "📅 Today's Airing Radar (Live Release Schedule)",
-            "▶ Continue Watching (Resume last episode)",
-            "📥 Download Episode (1080p MP4 via FFmpeg)",
-            "🎬 Configure Video Player (--config-player)",
-            "🗑️ Clear All Saved Data (--clear-data)",
-            "❓ Help & Shortcuts Guide",
-            "❌ Exit"
-        ]
         sel = fzf_select(menu_options, prompt="Choose an action > ")
-        if sel == 0:
-            await cmd_terminal()
+        if sel in async_actions:
+            await async_actions[sel]()
             break
-        elif sel == 1:
-            cmd_sync()
+        if sel in sync_exit_actions:
+            sync_exit_actions[sel]()
             break
-        elif sel == 2:
-            cmd_build_apk()
-            break
-        elif sel == 3:
-            cmd_update()
-            break
-        elif sel == 4:
-            from anilab.binge import run_binge_match
-            title = await run_binge_match()
-            if title:
-                await cmd_terminal(query=title, ep_num=1)
-            break
-        elif sel == 5:
-            from anilab.schedule import run_schedule_radar
-            res = await run_schedule_radar()
-            if res:
-                title, ep = res
-                await cmd_terminal(query=title, ep_num=ep)
-            break
-        elif sel == 6:
-            await cmd_terminal(continue_last=True)
-            break
-        elif sel == 7:
-            await cmd_terminal(download=True)
-            break
-        elif sel == 8:
+        if sel == 8:
             import player
             player.choose_player_interactive()
-            try:
-                input(f"\n{C_ORANGE}Press Enter to return to menu...{C_RESET}")
-            except (KeyboardInterrupt, EOFError):
-                break
         elif sel == 9:
             cmd_clear_data()
-            try:
-                input(f"\n{C_ORANGE}Press Enter to return to menu...{C_RESET}")
-            except (KeyboardInterrupt, EOFError):
-                break
         elif sel == 10:
             show_help()
-            try:
-                input(f"\n{C_ORANGE}Press Enter to return to menu...{C_RESET}")
-            except (KeyboardInterrupt, EOFError):
-                break
         else:
             print("Goodbye!")
+            break
+        if not _wait_menu_return():
             break
 
 # -----------------------------------------------------------------------------

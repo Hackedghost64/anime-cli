@@ -1,9 +1,12 @@
 """AniSkip API integration for looking up anime intros (OP) and outros (ED)."""
 from __future__ import annotations
 import asyncio
+import logging
 import re
 from typing import Any, Dict, List, Optional
 import httpx
+
+logger = logging.getLogger(__name__)
 
 try:
     from fastapi import APIRouter
@@ -31,65 +34,97 @@ def clean_anime_title(title: str) -> str:
     t = re.sub(r"[:\-_]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 
-async def lookup_mal_id(title: str) -> Optional[int]:
-    """Resolve anime title to MyAnimeList ID using AniList GraphQL (primary) and Jikan (fallback)."""
-    clean_title = clean_anime_title(title)
-    if not clean_title:
-        clean_title = title.strip()
-
-    if clean_title in _mal_id_cache:
-        return _mal_id_cache[clean_title]
-
-    client = get_http_client()
-
-    # 1. Primary: AniList GraphQL (Fast, reliable, no 504 errors)
+async def _lookup_mal_anilist(client: httpx.AsyncClient, clean_title: str) -> Optional[int]:
+    query = """
+    query ($search: String) {
+      Media (search: $search, type: ANIME) {
+        id
+        idMal
+      }
+    }
+    """
     try:
-        query = """
-        query ($search: String) {
-          Media (search: $search, type: ANIME) {
-            id
-            idMal
-          }
-        }
-        """
         r = await client.post(
             "https://graphql.anilist.co",
             json={"query": query, "variables": {"search": clean_title}},
-            timeout=5.0
+            timeout=5.0,
         )
-        if r.status_code == 200:
-            data = r.json()
-            media = data.get("data", {}).get("Media")
-            if media and media.get("idMal"):
-                mal_id = int(media["idMal"])
-                _mal_id_cache[clean_title] = mal_id
-                return mal_id
-    except Exception:
-        pass
+        if r.status_code != 200:
+            return None
+        media = r.json().get("data", {}).get("Media")
+        if media and media.get("idMal"):
+            return int(media["idMal"])
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.debug("AniList MAL lookup failed for %r: %s", clean_title, exc)
+    return None
 
-    # 2. Secondary fallback: Jikan API
+
+async def _lookup_mal_jikan(client: httpx.AsyncClient, clean_title: str) -> Optional[int]:
     try:
         r = await client.get(
             "https://api.jikan.moe/v4/anime",
             params={"q": clean_title, "limit": 1},
-            timeout=5.0
+            timeout=5.0,
         )
-        if r.status_code == 200:
-            data = r.json().get("data", [])
-            if data and data[0].get("mal_id"):
-                mal_id = int(data[0]["mal_id"])
-                _mal_id_cache[clean_title] = mal_id
-                return mal_id
-    except Exception:
-        pass
-
-    _mal_id_cache[clean_title] = None
+        if r.status_code != 200:
+            return None
+        data = r.json().get("data", [])
+        if data and data[0].get("mal_id"):
+            return int(data[0]["mal_id"])
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.debug("Jikan MAL lookup failed for %r: %s", clean_title, exc)
     return None
 
+
+async def lookup_mal_id(title: str) -> Optional[int]:
+    """Resolve anime title to MyAnimeList ID using AniList GraphQL (primary) and Jikan (fallback)."""
+    clean_title = clean_anime_title(title) or title.strip()
+    if clean_title in _mal_id_cache:
+        return _mal_id_cache[clean_title]
+
+    client = get_http_client()
+    mal_id = await _lookup_mal_anilist(client, clean_title)
+    if mal_id is None:
+        mal_id = await _lookup_mal_jikan(client, clean_title)
+
+    _mal_id_cache[clean_title] = mal_id
+    return mal_id
+
+
+def _parse_skip_payload(data: Dict[str, Any], mal_id: int) -> Dict[str, Any]:
+    if not data.get("found"):
+        return {"found": False, "results": [], "mal_id": mal_id}
+
+    results: List[Dict[str, Any]] = []
+    op_dict = None
+    ed_dict = None
+    for res in data.get("results", []):
+        interval = res.get("interval", {})
+        skip_type = str(res.get("skipType", "")).lower()
+        item = {
+            "type": skip_type,
+            "start": float(interval.get("startTime", 0)),
+            "end": float(interval.get("endTime", 0)),
+        }
+        results.append(item)
+        if skip_type == "op" and not op_dict:
+            op_dict = item
+        elif skip_type == "ed" and not ed_dict:
+            ed_dict = item
+
+    return {
+        "found": True,
+        "results": results,
+        "op": op_dict,
+        "ed": ed_dict,
+        "mal_id": mal_id,
+    }
+
+
 async def get_skip_times(
-    title: str, 
+    title: str,
     episode: int,
-    duration: float = 0.0
+    duration: float = 0.0,
 ) -> Dict[str, Any]:
     """Fetch skip intervals (OP / ED) for a given anime title and episode number."""
     mal_id = await lookup_mal_id(title)
@@ -97,51 +132,22 @@ async def get_skip_times(
         return {"found": False, "results": []}
 
     client = get_http_client()
-    try:
-        url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}"
-        # Zero tells AniSkip not to filter by duration when the exact runtime is unknown.
-        params = [
-            ("types[]", "op"),
-            ("types[]", "ed"),
-            ("episodeLength", str(int(duration)) if duration > 0 else "0")
-        ]
-        for attempt in range(2):
-            try:
-                r = await client.get(url, params=params, timeout=5.0)
-                if r.status_code == 200:
-                    data = r.json()
-                    if data.get("found"):
-                        results = []
-                        op_dict = None
-                        ed_dict = None
-                        for res in data.get("results", []):
-                            interval = res.get("interval", {})
-                            skip_type = str(res.get("skipType", "")).lower()
-                            item = {
-                                "type": skip_type,  # 'op' or 'ed'
-                                "start": float(interval.get("startTime", 0)),
-                                "end": float(interval.get("endTime", 0))
-                            }
-                            results.append(item)
-                            if skip_type == "op" and not op_dict:
-                                op_dict = item
-                            elif skip_type == "ed" and not ed_dict:
-                                ed_dict = item
-                        return {
-                            "found": True,
-                            "results": results,
-                            "op": op_dict,
-                            "ed": ed_dict,
-                            "mal_id": mal_id
-                        }
-                    return {"found": False, "results": [], "mal_id": mal_id}
-                if attempt == 0:
-                    await asyncio.sleep(0.75)
-            except Exception:
-                if attempt == 0:
-                    await asyncio.sleep(0.75)
-    except Exception:
-        pass
+    url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{episode}"
+    params = [
+        ("types[]", "op"),
+        ("types[]", "ed"),
+        ("episodeLength", str(int(duration)) if duration > 0 else "0"),
+    ]
+
+    for attempt in range(2):
+        try:
+            r = await client.get(url, params=params, timeout=5.0)
+            if r.status_code == 200:
+                return _parse_skip_payload(r.json(), mal_id)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.debug("AniSkip fetch attempt %d failed: %s", attempt + 1, exc)
+        if attempt == 0:
+            await asyncio.sleep(0.75)
 
     return {"found": False, "results": [], "mal_id": mal_id}
 

@@ -1,11 +1,14 @@
 """Database layer for anime watch progress and watchlist using aiosqlite."""
 from __future__ import annotations
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 import aiosqlite
 from config import settings
+
+logger = logging.getLogger(__name__)
 
 DB_FILE = settings().db_path
 _initialized = False
@@ -48,8 +51,8 @@ async def init_db():
         # Migration: add updated_at column if missing from older DBs
         try:
             await db.execute("ALTER TABLE watchlist ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
-        except Exception:
-            pass  # column already exists
+        except aiosqlite.OperationalError as exc:
+            logger.debug("Watchlist updated_at migration skipped: %s", exc)
         await db.commit()
     _initialized = True
 
@@ -237,6 +240,15 @@ async def get_all_watchlist() -> List[Dict[str, Any]]:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
 
+async def _should_apply_delta(db: aiosqlite.Connection, query: str, params: tuple, now: int, incoming_age: int) -> bool:
+    async with db.execute(query, params) as cursor:
+        existing = await cursor.fetchone()
+    if not existing:
+        return True
+    existing_age = max(0, now - int(existing["updated_at"] or 0))
+    return incoming_age < existing_age
+
+
 async def merge_watchlist_deltas(deltas: List[Dict[str, Any]], client_timestamp: int) -> int:
     """Merge incoming watchlist deltas using relative-age conflict resolution."""
     now = int(time.time())
@@ -253,48 +265,37 @@ async def merge_watchlist_deltas(deltas: List[Dict[str, Any]], client_timestamp:
             incoming_age = max(0, client_timestamp - client_updated_at)
             normalized_updated_at = max(0, now - incoming_age)
 
-            # Handle deletion
             if status == "REMOVED":
                 await db.execute("DELETE FROM watchlist WHERE anime_id=?", (anime_id,))
                 updated_count += 1
                 continue
 
-            async with db.execute(
-                "SELECT updated_at FROM watchlist WHERE anime_id=?",
-                (anime_id,)
-            ) as cursor:
-                existing = await cursor.fetchone()
+            if not await _should_apply_delta(
+                db, "SELECT updated_at FROM watchlist WHERE anime_id=?", (anime_id,), now, incoming_age
+            ):
+                continue
 
-            should_update = False
-            if not existing:
-                should_update = True
-            else:
-                existing_age = max(0, now - int(existing["updated_at"] or 0))
-                if incoming_age < existing_age:
-                    should_update = True
-
-            if should_update:
-                added_at = int(d.get("added_at") or d.get("created_at") or now)
-                await db.execute("""
-                    INSERT INTO watchlist
-                    (anime_id, anime_title, anime_poster, anime_type, status, added_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(anime_id) DO UPDATE SET
-                        status=excluded.status,
-                        updated_at=excluded.updated_at,
-                        anime_title=CASE WHEN excluded.anime_title != '' THEN excluded.anime_title ELSE watchlist.anime_title END,
-                        anime_poster=CASE WHEN excluded.anime_poster != '' THEN excluded.anime_poster ELSE watchlist.anime_poster END,
-                        anime_type=CASE WHEN excluded.anime_type != '' THEN excluded.anime_type ELSE watchlist.anime_type END
-                """, (
-                    anime_id,
-                    d.get("anime_title") or d.get("title") or "",
-                    d.get("anime_poster") or d.get("poster") or "",
-                    d.get("anime_type") or "",
-                    status,
-                    added_at,
-                    normalized_updated_at
-                ))
-                updated_count += 1
+            added_at = int(d.get("added_at") or d.get("created_at") or now)
+            await db.execute("""
+                INSERT INTO watchlist
+                (anime_id, anime_title, anime_poster, anime_type, status, added_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(anime_id) DO UPDATE SET
+                    status=excluded.status,
+                    updated_at=excluded.updated_at,
+                    anime_title=CASE WHEN excluded.anime_title != '' THEN excluded.anime_title ELSE watchlist.anime_title END,
+                    anime_poster=CASE WHEN excluded.anime_poster != '' THEN excluded.anime_poster ELSE watchlist.anime_poster END,
+                    anime_type=CASE WHEN excluded.anime_type != '' THEN excluded.anime_type ELSE watchlist.anime_type END
+            """, (
+                anime_id,
+                d.get("anime_title") or d.get("title") or "",
+                d.get("anime_poster") or d.get("poster") or "",
+                d.get("anime_type") or "",
+                status,
+                added_at,
+                normalized_updated_at
+            ))
+            updated_count += 1
         await db.commit()
     return updated_count
 
@@ -308,8 +309,8 @@ async def clear_all_data() -> Dict[str, int]:
         await db.commit()
         try:
             await db.execute("VACUUM")
-        except Exception:
-            pass
+        except aiosqlite.Error as exc:
+            logger.debug("SQLite VACUUM skipped: %s", exc)
     return {"watch_progress": max(0, prog_count), "watchlist": max(0, wl_count)}
 
 def reset_db_state() -> None:

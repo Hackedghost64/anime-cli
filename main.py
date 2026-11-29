@@ -1,5 +1,6 @@
 """FastAPI entry point for the Anime Streaming App."""
 from __future__ import annotations
+import logging
 import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -52,8 +53,8 @@ if not os.path.exists(STATIC_DIR) or not os.path.exists(os.path.join(STATIC_DIR,
         alt_static = os.path.join(os.path.dirname(os.path.abspath(anilab.__file__)), "static")
         if os.path.exists(alt_static):
             STATIC_DIR = alt_static
-    except Exception:
-        pass
+    except ImportError as exc:
+        logging.getLogger(__name__).debug("Alternative static dir unavailable: %s", exc)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.api_route("/", methods=["GET", "HEAD"])

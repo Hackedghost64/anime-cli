@@ -4,11 +4,14 @@ Provides mood/vibe based matching, AniList querying, and 1-click play.
 from __future__ import annotations
 import asyncio
 import html
+import logging
 import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import db
+
+logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
 # ANSI Color Palette
@@ -179,8 +182,8 @@ async def fetch_binge_pool(
             cursor = await conn.execute("SELECT DISTINCT anime_title FROM watch_progress WHERE anime_title != ''")
             rows = await cursor.fetchall()
             watched_titles = {r[0].strip().lower() for r in rows if r[0]}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not load watched titles from DB: %s", exc)
 
     # 2. Query AniList GraphQL
     try:
@@ -194,7 +197,8 @@ async def fetch_binge_pool(
                 return []
             data = resp.json()
             media_list = data.get("data", {}).get("Page", {}).get("media", [])
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("AniList binge pool query failed: %s", exc)
         return []
 
     # 3. Filter out watched and invalid items
@@ -259,28 +263,29 @@ def render_binge_card(anime: Dict[str, Any], vibe_name: str) -> None:
         print(f"{C_PURPLE}│{C_RESET}  {l:<{width-5}} {C_PURPLE}│{C_RESET}")
     print(f"{C_PURPLE}╰{sep}╯{C_RESET}\n")
 
+def _prompt_binge_select(options: List[str], prompt: str, has_fzf: bool) -> int:
+    if has_fzf:
+        from cli import fzf_select
+        res = fzf_select(options, prompt=prompt)
+        return res if res is not None else 0
+
+    print(f"\n{C_BOLD}{prompt}{C_RESET}")
+    for idx, opt in enumerate(options, 1):
+        print(f"  [{idx}] {opt}")
+    try:
+        choice = input(f"{C_CYAN}Select option (1-{len(options)}): {C_RESET}").strip()
+        if choice.isdigit() and 1 <= int(choice) <= len(options):
+            return int(choice) - 1
+    except (KeyboardInterrupt, EOFError) as exc:
+        logger.debug("Binge prompt cancelled: %s", exc)
+    return 0
+
+
 async def run_binge_match(dub_pref: Optional[bool] = None) -> Optional[str]:
     """Runs the 3-question quick match and returns chosen anime title to stream."""
     import shutil
     has_fzf = bool(shutil.which("fzf"))
-    
-    # Helper for fast selection
-    def prompt_select(options: List[str], prompt: str) -> int:
-        if has_fzf:
-            from cli import fzf_select
-            res = fzf_select(options, prompt=prompt)
-            return res if res is not None else 0
-        else:
-            print(f"\n{C_BOLD}{prompt}{C_RESET}")
-            for idx, opt in enumerate(options, 1):
-                print(f"  [{idx}] {opt}")
-            try:
-                choice = input(f"{C_CYAN}Select option (1-{len(options)}): {C_RESET}").strip()
-                if choice.isdigit() and 1 <= int(choice) <= len(options):
-                    return int(choice) - 1
-            except (KeyboardInterrupt, EOFError):
-                pass
-            return 0
+    prompt_select = lambda options, prompt: _prompt_binge_select(options, prompt, has_fzf)
 
     print(f"\n{C_BOLD}{C_PURPLE}🎲 BINGE ROULETTE — Quick Match (3 Questions){C_RESET}\n")
 
